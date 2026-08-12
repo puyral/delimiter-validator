@@ -2,6 +2,8 @@
 name = "delimiter-validator"
 version = "0.1.0"
 edition = "2024"
+description = "Check that Scheme (or other Lisp-family) delimiters are balanced."
+authors = ["Simon Jeanteur <github@puyral.fr>"]
 
 [dependencies]
 memchr = "2.8.3"
