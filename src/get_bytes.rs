@@ -1,4 +1,8 @@
-use std::{fs::File, io::{self, prelude::Read}, ops::Deref};
+use std::{
+    fs::File,
+    io::{self, prelude::Read},
+    ops::Deref,
+};
 
 use memmap2::{Advice::Sequential, Mmap};
 
@@ -21,21 +25,20 @@ impl Deref for Input {
 
 /// Returns the input bytes, either by memory-mapping the given file or by
 /// reading everything from stdin when no file was provided.
-pub fn get_bytes(file: Option<File>) -> impl Deref<Target = [u8]> {
+pub fn get_bytes(file: Option<File>) -> Result<impl Deref<Target = [u8]>, String> {
     match file {
         Some(file) => {
-            let mmap = unsafe { Mmap::map(&file).expect("failed to mmap file") };
+            let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("failed to mmap file: {e}"))? };
             let _ = mmap.advise(Sequential);
-            Input::Mapped(mmap)
+            Ok(Input::Mapped(mmap))
         }
         None => {
             let mut buf = Vec::new();
-            let stdin = io::stdin();
-            stdin
+            io::stdin()
                 .lock()
                 .read_to_end(&mut buf)
-                .expect("failed to read stdin");
-            Input::Read(buf)
+                .map_err(|e| format!("failed to read stdin: {e}"))?;
+            Ok(Input::Read(buf))
         }
     }
 }

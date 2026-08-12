@@ -1,115 +1,48 @@
-use std::{env, fs::File, path::PathBuf, process::exit};
+use std::{env, fs::File, io, path::PathBuf, process::exit};
 
-mod get_bytes;
+use scheme_validator::get_bytes;
+use scheme_validator::scan::scan;
+use scheme_validator::Config;
 
 fn main() {
-    let mut file = None;
-    let mut comments = vec![];
-    let mut line_comments = vec![];
-    let (open, close) = parse_args(&mut file, &mut line_comments, &mut comments);
-    let file = file.map(|f| File::open(f).unwrap());
-    let file = &get_bytes::get_bytes(file);
-    read_all(file, &open, &close, &line_comments, &comments);
-}
-
-#[derive(Debug, Default)]
-struct State {
-    depth: isize,
-    start_line: usize,
-    start_depth: isize,
-    line_n: usize,
-}
-
-fn read_all(
-    file: &[u8],
-    open: &str,
-    close: &str,
-    line_comments: &[String],
-    comments: &[(String, String)],
-) {
-    let mut s: State = Default::default();
-
-    let mut i = 0;
-
-    let mut in_comment: Option<&str> = None;
-
-    while i < file.len() {
-        let c = file[i];
-        'a: {
-            // new line
-            if c == b'\n' {
-                s.println(file, i);
-                break 'a;
-            }
-            /* ( */
-
-            // closing comment
-            if let Some(close) = in_comment {
-                if file[i..].starts_with(close.as_bytes()) {
-                    in_comment = None;
-                }
-                break 'a;
-            }
-
-            // opening/closing delimiter
-            if file[i..].starts_with(open.as_bytes()) {
-                s.depth += 1;
-            } else if file[i..].starts_with(close.as_bytes()) {
-                s.depth -= 1;
-            }
-
-            // line comment
-            if line_comments
-                .iter()
-                .any(|d| file[i..].starts_with(d.as_bytes()))
-            {
-                // jump to the end of the line
-                i = memchr::memchr(b'\n', &file[i..])
-                    .map(|j| j + i)
-                    .unwrap_or(file.len());
-                s.println(file, i);
-                break 'a;
-            }
-
-            // opening comment
-            if let Some((_, close)) = comments
-                .iter()
-                .find(|(open, _)| file[i..].starts_with(open.as_bytes()))
-            {
-                in_comment = Some(close.as_str());
-                break 'a;
-            }
-        };
-        i += 1;
+    let cfg = parse_args();
+    if let Err(err) = run(&cfg) {
+        eprintln!("error: {err}");
+        exit(1);
     }
 }
 
-impl State {
-    fn println(&mut self, file: &[u8], i: usize) {
-        let line = str::from_utf8(&file[self.start_line..i]).unwrap();
-        println!("{}: {line}", self.start_depth);
-        self.start_depth = self.depth;
-        self.start_line = i + 1;
-        self.line_n += 1;
-    }
+fn run(cfg: &Config) -> Result<(), String> {
+    let file = match &cfg.file {
+        Some(path) => Some(
+            File::open(path)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let bytes = get_bytes::get_bytes(file)?;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    scan(&bytes, cfg, cfg.use_memmem, &mut out)
 }
 
-fn parse_args(
-    file: &mut Option<PathBuf>,
-    line_comments: &mut Vec<String>,
-    comments: &mut Vec<(String, String)>,
-) -> (String, String) {
+fn parse_args() -> Config {
     let mut args = env::args().skip(1);
 
+    let mut positional_only = false;
     let mut bopen = None;
     let mut bclose = None;
+    let mut file = None;
+    let mut line_comments = vec![];
+    let mut comments = vec![];
+    let mut nested_comments = false;
+    let mut use_memmem = true;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => display_help(0),
             "-l" | "--line-comment-delimiter" => {
-                let d = next_arg(&mut args, &arg);
-                line_comments.push(d);
+                line_comments.push(next_arg(&mut args, &arg));
             }
             "-c" | "--comment-delimiter" => {
                 let open = next_arg(&mut args, &arg);
@@ -117,20 +50,31 @@ fn parse_args(
                 comments.push((open, close));
             }
             "-f" | "--file" => {
-                *file = Some(PathBuf::from(next_arg(&mut args, &arg)));
+                file = Some(PathBuf::from(next_arg(&mut args, &arg)));
             }
-            _ => match (&bopen, &bclose) {
-                (None, None) => {
-                    bopen = Some(arg);
+            "-n" | "--nested-comments" => nested_comments = true,
+            "-b" | "--byte-by-byte" => use_memmem = false,
+            "--" => positional_only = true,
+            _ if positional_only || !arg.starts_with('-') || arg == "-" => {
+                match (&bopen, &bclose) {
+                    (None, None) => bopen = Some(arg),
+                    (Some(_), None) => bclose = Some(arg),
+                    _ => display_error("opening and closing delimiters already defined"),
                 }
-                (Some(_), None) => {
-                    bclose = Some(arg);
-                }
-                _ => display_error("opening and closing delimiters already defined"),
-            },
+            }
+            _ => display_error(&format!("unexpected argument '{arg}'")),
         }
     }
-    (bopen.unwrap_or_else(|| "(".to_string()), bclose.unwrap_or_else(|| ")".to_string()))
+
+    Config {
+        open: bopen.unwrap_or_else(|| "(".to_string()),
+        close: bclose.unwrap_or_else(|| ")".to_string()),
+        file,
+        line_comments,
+        comments,
+        nested_comments,
+        use_memmem,
+    }
 }
 
 fn next_arg(args: &mut std::iter::Skip<env::Args>, flag: &str) -> String {
@@ -171,7 +115,14 @@ OPTIONS:
     -c, --comment-delimiter <OPEN> <CLOSE>
                                   Treat OPEN/CLOSE as a block comment pair;
                                   anything inside is ignored. May be repeated.
+    -n, --nested-comments          Allow block comments to nest inside each
+                                   other. Off by default.
+    -b, --byte-by-byte             Use the simple byte-by-byte scanner instead
+                                   of the (default) fast substring-search one.
     -h, --help                    Show this help message and exit.
+
+Use \"--\" to treat the remaining arguments as literal delimiters (for example
+one that starts with a dash).
 ",
         ver = env!("CARGO_PKG_VERSION")
     );
@@ -181,3 +132,4 @@ fn display_help(ret: i32) -> ! {
     print_help();
     exit(ret)
 }
+
