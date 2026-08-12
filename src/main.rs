@@ -1,9 +1,7 @@
 use std::{fs::File, io, path::PathBuf};
 
-use clap::{error::ErrorKind, Parser};
-use scheme_validator::get_bytes;
-use scheme_validator::scan::scan;
-use scheme_validator::Config;
+use clap::{Parser, error::ErrorKind};
+use delimiter_validator::{Config, get_bytes, scan::scan};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -184,10 +182,9 @@ fn usage_error(msg: &str) -> ! {
 
 fn run(cfg: &Config) -> Result<(), String> {
     let file = match &cfg.file {
-        Some(path) => Some(
-            File::open(path)
-                .map_err(|e| format!("failed to open {}: {e}", path.display()))?,
-        ),
+        Some(path) => {
+            Some(File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?)
+        }
         None => None,
     };
     let bytes = get_bytes::get_bytes(file)?;
@@ -218,7 +215,10 @@ mod tests {
     #[test]
     fn scheme_template() {
         let c = build(&["-t", "scheme"]);
-        assert_eq!(c.delims, vec![("(".into(), ")".into()), ("[".into(), "]".into())]);
+        assert_eq!(
+            c.delims,
+            vec![("(".into(), ")".into()), ("[".into(), "]".into())]
+        );
         assert_eq!(c.line_comments, vec![";".to_string()]);
         assert_eq!(
             c.comments,
