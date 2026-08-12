@@ -12,8 +12,14 @@ use scheme_validator::Config;
     about = "Check that Scheme (or other Lisp-family) delimiters are balanced.",
     after_help = "Delimiter pairs are given as alternating OPEN CLOSE positionals and are \
                   matched so that a closing delimiter must close the most recently opened one \
-                  (default, when none are given: \"(\" and \")\"). Separate options from \
-                  delimiters that start with a dash with \"--\", e.g. scheme-validator -- '->' '<-'."
+                  (default, when none are given: \"(\" and \")\"). \'-t scheme\' sets (), [] with \
+                  ; line comments and nested #| |# comments; \'-t rust\' sets (), {}, [] with // and \
+                  /* */ comments and no nesting. \'scheme\' and \'rust\' also treat a double quote \
+                  (\"\") as a comment, so delimiters inside string literals are ignored. NOTE: \
+                  escaped quotes are NOT handled yet, so a \\\" inside a string will close it \
+                  early. Explicit delimiters and comment flags override the template. Separate \
+                  options from delimiters that start with a dash with \"--\", e.g. \
+                  scheme-validator -- '->' '<-'."
 )]
 struct Args {
     /// Read input from FILE instead of stdin.
@@ -50,16 +56,53 @@ struct Args {
     #[arg(short = 'e', long, value_name = "N")]
     end_line: Option<usize>,
 
-    /// Delimiter pairs (OPEN CLOSE), e.g. '(' ')' '[' ']'.
+    /// Preset mode: "scheme" (subsets (), [] ; comments and nested #| |#) or
+    /// "rust" ((), {}, [] with // and /* */, no nesting). Both treat a double
+    /// quote as a comment (escaped quotes not handled). Any explicit
+    /// delimiter/comment flags override the template.
+    #[arg(short, long, value_name = "NAME")]
+    template: Option<String>,
+
+    /// Delimiter pairs (OPEN CLOSE), e.g. '(' ')' '[' ']'. Overrides the
+    /// template's delimiters if a template is given.
     #[arg(value_name = "DELIM")]
     delims: Vec<String>,
 }
+
+struct Template {
+    delims: &'static [(&'static str, &'static str)],
+    line_comments: &'static [&'static str],
+    comments: &'static [(&'static str, &'static str)],
+    nested: bool,
+}
+
+const SCHEME: Template = Template {
+    delims: &[("(", ")"), ("[", "]")],
+    line_comments: &[";"],
+    comments: &[("#|", "|#"), ("\"", "\"")],
+    nested: true,
+};
+
+const RUST: Template = Template {
+    delims: &[("(", ")"), ("{", "}"), ("[", "]")],
+    line_comments: &["//"],
+    comments: &[("/*", "*/"), ("\"", "\"")],
+    nested: false,
+};
 
 fn main() {
     let cli = Args::parse();
     if let Err(err) = run(&build_config(cli)) {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn template(name: &str) -> Option<&'static Template> {
+    match name {
+        "scheme" => Some(&SCHEME),
+        "rust" => Some(&RUST),
+        _ => None,
     }
 }
 
@@ -73,9 +116,15 @@ fn build_config(cli: Args) -> Config {
         usage_error("--start-line must not be greater than --end-line");
     }
 
-    let delims = if cli.delims.is_empty() {
-        vec![("(".to_string(), ")".to_string())]
-    } else {
+    let tpl = match cli.template.as_deref() {
+        None => None,
+        Some(name) => template(name).or_else(|| {
+            usage_error("unknown template; available: scheme, rust");
+        }),
+    };
+
+    // Explicit delimiters override the template's.
+    let delims: Vec<(String, String)> = if !cli.delims.is_empty() {
         if !cli.delims.len().is_multiple_of(2) {
             usage_error("expected delimiter pairs (OPEN CLOSE), i.e. an even number of arguments");
         }
@@ -83,20 +132,45 @@ fn build_config(cli: Args) -> Config {
             .chunks(2)
             .map(|c| (c[0].clone(), c[1].clone()))
             .collect()
+    } else if let Some(t) = tpl {
+        t.delims
+            .iter()
+            .map(|(o, c)| (o.to_string(), c.to_string()))
+            .collect()
+    } else {
+        vec![("(".to_string(), ")".to_string())]
     };
 
-    let comments = cli
-        .comment
-        .chunks(2)
-        .map(|c| (c[0].clone(), c[1].clone()))
-        .collect();
+    let line_comments: Vec<String> = if !cli.line_comment.is_empty() {
+        cli.line_comment
+    } else if let Some(t) = tpl {
+        t.line_comments.iter().map(|s| s.to_string()).collect()
+    } else {
+        vec![]
+    };
+
+    let comments: Vec<(String, String)> = if !cli.comment.is_empty() {
+        cli.comment
+            .chunks(2)
+            .map(|c| (c[0].clone(), c[1].clone()))
+            .collect()
+    } else if let Some(t) = tpl {
+        t.comments
+            .iter()
+            .map(|(o, c)| (o.to_string(), c.to_string()))
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let nested_comments = cli.nested_comments || tpl.is_some_and(|t| t.nested);
 
     Config {
         delims,
         file: cli.file,
-        line_comments: cli.line_comment,
+        line_comments,
         comments,
-        nested_comments: cli.nested_comments,
+        nested_comments,
         use_memmem: !cli.byte_by_byte,
         start_line: cli.start_line,
         end_line: cli.end_line,
@@ -120,4 +194,72 @@ fn run(cfg: &Config) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     scan(&bytes, cfg, &mut out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(args: &[&str]) -> Config {
+        let mut argv = vec!["scheme-validator"];
+        argv.extend_from_slice(args);
+        build_config(Args::parse_from(argv))
+    }
+
+    #[test]
+    fn default_is_single_paren_pair() {
+        let c = build(&[]);
+        assert_eq!(c.delims, vec![("(".to_string(), ")".to_string())]);
+        assert!(c.line_comments.is_empty());
+        assert!(c.comments.is_empty());
+        assert!(!c.nested_comments);
+    }
+
+    #[test]
+    fn scheme_template() {
+        let c = build(&["-t", "scheme"]);
+        assert_eq!(c.delims, vec![("(".into(), ")".into()), ("[".into(), "]".into())]);
+        assert_eq!(c.line_comments, vec![";".to_string()]);
+        assert_eq!(
+            c.comments,
+            vec![("#|".into(), "|#".into()), ("\"".into(), "\"".into())]
+        );
+        assert!(c.nested_comments);
+    }
+
+    #[test]
+    fn rust_template() {
+        let c = build(&["-t", "rust"]);
+        assert_eq!(
+            c.delims,
+            vec![
+                ("(".into(), ")".into()),
+                ("{".into(), "}".into()),
+                ("[".into(), "]".into())
+            ]
+        );
+        assert_eq!(c.line_comments, vec!["//".to_string()]);
+        assert_eq!(
+            c.comments,
+            vec![("/*".into(), "*/".into()), ("\"".into(), "\"".into())]
+        );
+        assert!(!c.nested_comments);
+    }
+
+    #[test]
+    fn explicit_delims_override_template() {
+        let c = build(&["-t", "scheme", "'('", "')'"]);
+        assert_eq!(c.delims, vec![("'('".to_string(), "')'".to_string())]);
+        // comments still come from the template
+        assert_eq!(
+            c.comments,
+            vec![("#|".into(), "|#".into()), ("\"".into(), "\"".into())]
+        );
+    }
+
+    #[test]
+    fn explicit_comments_override_template() {
+        let c = build(&["-t", "scheme", "-l", ";;"]);
+        assert_eq!(c.line_comments, vec![";;".to_string()]);
+    }
 }

@@ -49,12 +49,7 @@ impl State {
 
     /// Emit the line ending at byte `boundary` (the newline index, or `file.len()`
     /// for a final line without a newline), then advance the line position.
-    fn end_line(
-        &mut self,
-        file: &[u8],
-        boundary: usize,
-        out: &mut dyn Write,
-    ) -> Result<(), String> {
+    fn end_line(&mut self, file: &[u8], boundary: usize, out: &mut impl Write) -> Result<(), String> {
         if self.verbose && self.in_range(self.scan_line) {
             let line = str::from_utf8(&file[self.scan_start..boundary]).map_err(|_| {
                 format!("input is not valid UTF-8 on line {}", self.scan_line)
@@ -111,7 +106,7 @@ fn step<'a>(
     cfg: &'a Config,
     s: &mut State,
     in_comment: &mut Vec<&'a [u8]>,
-    out: &mut dyn Write,
+    out: &mut impl Write,
 ) -> Result<usize, String> {
     let rest = &file[i..];
     if file[i] == b'\n' {
@@ -185,7 +180,7 @@ fn step<'a>(
 }
 
 /// Baseline scanner: inspect every byte in turn.
-pub fn read_all(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result<(), String> {
+pub fn read_all(file: &[u8], cfg: &Config, out: &mut impl Write) -> Result<(), String> {
     let mut s: State = State::from_cfg(cfg);
     let mut in_comment: Vec<&[u8]> = Vec::new();
     let mut i = 0;
@@ -238,7 +233,7 @@ impl Candidates {
 /// Scanner optimized with a substring-search fast-forward: skip to the next
 /// position that could begin a delimiter or comment instead of inspecting
 /// every byte. This is the linear (memmem-style) variant.
-pub fn read_all_memmem(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result<(), String> {
+pub fn read_all_memmem(file: &[u8], cfg: &Config, out: &mut impl Write) -> Result<(), String> {
     let cand = Candidates::new(cfg);
     let mut s: State = State::from_cfg(cfg);
     let mut in_comment: Vec<&[u8]> = Vec::new();
@@ -255,7 +250,7 @@ pub fn read_all_memmem(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result
 
 /// Run the scanner. By default only errors are reported (as `Err`); with
 /// `cfg.verbose` the whole per-line depth table is emitted to `out` as well.
-pub fn scan<W: Write>(file: &[u8], cfg: &Config, out: &mut W) -> Result<(), String> {
+pub fn scan(file: &[u8], cfg: &Config, out: &mut impl Write) -> Result<(), String> {
     if cfg.use_memmem {
         read_all_memmem(file, cfg, out)
     } else {
