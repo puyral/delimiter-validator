@@ -10,8 +10,7 @@ fn sink() -> io::Sink {
 }
 
 fn config() -> Config {    Config {
-        open: "(".into(),
-        close: ")".into(),
+        delims: vec![("(".into(), ")".into())],
         file: None,
         line_comments: vec![";".into()],
         comments: vec![("#|".into(), "|#".into())],

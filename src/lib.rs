@@ -2,8 +2,7 @@ pub mod get_bytes;
 pub mod scan;
 
 pub struct Config {
-    pub open: String,
-    pub close: String,
+    pub delims: Vec<(String, String)>,
     pub file: Option<std::path::PathBuf>,
     pub line_comments: Vec<String>,
     pub comments: Vec<(String, String)>,

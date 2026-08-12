@@ -10,11 +10,9 @@ struct Pos {
 
 #[derive(Debug, Default)]
 struct State {
-    // Running delimiter depth (also used for the verbose per-line table).
-    depth: isize,
-    // Positions of currently-open delimiters, so the first truly-unbalanced
-    // one can be reported with line/column.
-    opens: Vec<Pos>,
+    // Currently open delimiters: (pair index, position). Its length is the
+    // nesting depth, and the top must match the next closing delimiter.
+    stack: Vec<(usize, Pos)>,
     // Position tracking while scanning.
     scan_start: usize, // byte offset of the start of the current line
     scan_line: usize,  // 1-based number of the current line
@@ -61,10 +59,16 @@ impl State {
             let line = str::from_utf8(&file[self.scan_start..boundary]).map_err(|_| {
                 format!("input is not valid UTF-8 on line {}", self.scan_line)
             })?;
-            writeln!(out, "{}: {}->{}: {line}", self.scan_line, self.line_start_depth, self.depth)
-                .map_err(|e| format!("failed to write output: {e}"))?;
+            writeln!(
+                out,
+                "{}: {}->{}: {line}",
+                self.scan_line,
+                self.line_start_depth,
+                self.stack.len()
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
         }
-        self.line_start_depth = self.depth;
+        self.line_start_depth = self.stack.len() as isize;
         self.scan_start = boundary + 1;
         self.scan_line += 1;
         Ok(())
@@ -85,13 +89,14 @@ fn finalize(in_comment: &[&[u8]], s: &State, cfg: &Config) -> Result<(), String>
             String::from_utf8_lossy(close)
         ));
     }
-    if let Some(first) = s.opens.first() {
+    if let Some(&(idx, pos)) = s.stack.first() {
+        let open = &cfg.delims[idx].0;
         return Err(format!(
             "{} unclosed opening delimiter(s) '{}' (first at line {}, column {})",
-            s.opens.len(),
-            cfg.open,
-            first.line,
-            first.col
+            s.stack.len(),
+            open,
+            pos.line,
+            pos.col
         ));
     }
     Ok(())
@@ -118,30 +123,44 @@ fn step<'a>(
     if let Some(&close) = in_comment.last() {
         if rest.starts_with(close) {
             in_comment.pop();
-        } else if cfg.nested_comments {
-            if let Some((_, open_close)) = find_open(cfg, rest) {
-                in_comment.push(open_close.as_bytes());
-            }
+        } else if cfg.nested_comments
+            && let Some((_, open_close)) = find_open(cfg, rest)
+        {
+            in_comment.push(open_close.as_bytes());
         }
         return Ok(i + 1);
     }
 
     let col = i - s.scan_start + 1;
 
-    // opening/closing delimiter
-    if rest.starts_with(cfg.open.as_bytes()) {
-        s.depth += 1;
-        s.opens.push(Pos {
-            line: s.scan_line,
-            col,
-        });
-    } else if rest.starts_with(cfg.close.as_bytes()) {
-        s.depth -= 1;
-        if s.opens.pop().is_none() {
-            return Err(format!(
-                "unmatched closing delimiter '{}' at line {}, column {}",
-                cfg.close, s.scan_line, col
-            ));
+    // opening/closing delimiters: for each pair, try to match this position.
+    for (idx, (open, close)) in cfg.delims.iter().enumerate() {
+        if rest.starts_with(open.as_bytes()) {
+            s.stack.push((idx, Pos {
+                line: s.scan_line,
+                col,
+            }));
+            break;
+        }
+        if rest.starts_with(close.as_bytes()) {
+            match s.stack.pop() {
+                // top of the stack must be the matching open of the same pair
+                Some((top_idx, _)) if top_idx == idx => {}
+                Some((top_idx, _)) => {
+                    let (expected_open, expected_close) = (&cfg.delims[top_idx].0, &cfg.delims[top_idx].1);
+                    return Err(format!(
+                        "mismatched closing delimiter: expected '{}' to close '{}', but found '{}' at line {}, column {}",
+                        expected_close, expected_open, close, s.scan_line, col
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unmatched closing delimiter '{close}' at line {}, column {}",
+                        s.scan_line, col
+                    ));
+                }
+            }
+            break;
         }
     }
 
@@ -189,8 +208,10 @@ impl Candidates {
     fn new(cfg: &Config) -> Self {
         let mut t = [false; 256];
         t[b'\n' as usize] = true;
-        t[cfg.open.as_bytes()[0] as usize] = true;
-        t[cfg.close.as_bytes()[0] as usize] = true;
+        for (open, close) in &cfg.delims {
+            t[open.as_bytes()[0] as usize] = true;
+            t[close.as_bytes()[0] as usize] = true;
+        }
         for lc in &cfg.line_comments {
             t[lc.as_bytes()[0] as usize] = true;
         }
@@ -205,8 +226,8 @@ impl Candidates {
     /// `file.len()` if none. Linear in the scanned region (no re-scanning).
     #[inline]
     fn next(&self, file: &[u8], pos: usize) -> usize {
-        for i in pos..file.len() {
-            if self.table[file[i] as usize] {
+        for (i, &b) in file.iter().enumerate().skip(pos) {
+            if self.table[b as usize] {
                 return i;
             }
         }
@@ -252,8 +273,7 @@ mod tests {
 
     fn cfg(open: &str, close: &str) -> Config {
         Config {
-            open: open.into(),
-            close: close.into(),
+            delims: vec![(open.into(), close.into())],
             file: None,
             line_comments: vec![],
             comments: vec![],
@@ -283,6 +303,61 @@ mod tests {
         let err = read_all(b"(a)\n)\n", &cfg("(", ")"), &mut out).unwrap_err();
         assert!(
             err.contains("line 2, column 1"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    fn pairs_cfg() -> Config {
+        Config {
+            delims: vec![("(".into(), ")".into()), ("[".into(), "]".into())],
+            file: None,
+            line_comments: vec![],
+            comments: vec![],
+            nested_comments: false,
+            use_memmem: false,
+            start_line: None,
+            end_line: None,
+            verbose: true,
+        }
+    }
+
+    #[test]
+    fn multi_pair_balanced() {
+        let mut out = sink();
+        assert!(read_all(b"([a] [b (c)])", &pairs_cfg(), &mut out).is_ok());
+    }
+
+    #[test]
+    fn cross_nesting_is_reported() {
+        // `([)]` closes the '(' with ')' while '[' is still open.
+        let mut out = sink();
+        let err = read_all(b"([)]", &pairs_cfg(), &mut out).unwrap_err();
+        assert!(
+            err.contains("expected ']' to close '['") && err.contains("found ')'"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    fn three_pairs_cfg() -> Config {
+        Config {
+            delims: vec![("(".into(), ")".into()), ("[".into(), "]".into()), ("{".into(), "}".into())],
+            file: None,
+            line_comments: vec![],
+            comments: vec![],
+            nested_comments: false,
+            use_memmem: false,
+            start_line: None,
+            end_line: None,
+            verbose: true,
+        }
+    }
+
+    #[test]
+    fn cross_nesting_is_reported_second_tail() {
+        let mut out = sink();
+        let err = read_all(b"({)}", &three_pairs_cfg(), &mut out).unwrap_err();
+        assert!(
+            err.contains("expected '}' to close '{'"),
             "unexpected error message: {err}"
         );
     }
