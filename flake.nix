@@ -22,7 +22,7 @@
       ];
       perSystem = { self', ... }: {
         devShells.default = self'.devShells.rust;
-        #packages.default = self'.packages.lspranto;
+        packages.default = self'.packages.delimiter-validator;
 
         treefmt.programs = {
           nixfmt.enable = true;
@@ -30,7 +30,11 @@
         };
       };
 
-      systems = [ "x86_64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
 
     });
 }

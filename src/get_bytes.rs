@@ -28,7 +28,8 @@ impl Deref for Input {
 pub fn get_bytes(file: Option<File>) -> Result<impl Deref<Target = [u8]>, String> {
     match file {
         Some(file) => {
-            let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("failed to mmap file: {e}"))? };
+            let mmap =
+                unsafe { Mmap::map(&file).map_err(|e| format!("failed to mmap file: {e}"))? };
             let _ = mmap.advise(Sequential);
             Ok(Input::Mapped(mmap))
         }

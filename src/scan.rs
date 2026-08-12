@@ -49,11 +49,15 @@ impl State {
 
     /// Emit the line ending at byte `boundary` (the newline index, or `file.len()`
     /// for a final line without a newline), then advance the line position.
-    fn end_line(&mut self, file: &[u8], boundary: usize, out: &mut impl Write) -> Result<(), String> {
+    fn end_line(
+        &mut self,
+        file: &[u8],
+        boundary: usize,
+        out: &mut impl Write,
+    ) -> Result<(), String> {
         if self.verbose && self.in_range(self.scan_line) {
-            let line = str::from_utf8(&file[self.scan_start..boundary]).map_err(|_| {
-                format!("input is not valid UTF-8 on line {}", self.scan_line)
-            })?;
+            let line = str::from_utf8(&file[self.scan_start..boundary])
+                .map_err(|_| format!("input is not valid UTF-8 on line {}", self.scan_line))?;
             writeln!(
                 out,
                 "{}: {}->{}: {line}",
@@ -131,10 +135,13 @@ fn step<'a>(
     // opening/closing delimiters: for each pair, try to match this position.
     for (idx, (open, close)) in cfg.delims.iter().enumerate() {
         if rest.starts_with(open.as_bytes()) {
-            s.stack.push((idx, Pos {
-                line: s.scan_line,
-                col,
-            }));
+            s.stack.push((
+                idx,
+                Pos {
+                    line: s.scan_line,
+                    col,
+                },
+            ));
             break;
         }
         if rest.starts_with(close.as_bytes()) {
@@ -142,7 +149,8 @@ fn step<'a>(
                 // top of the stack must be the matching open of the same pair
                 Some((top_idx, _)) if top_idx == idx => {}
                 Some((top_idx, _)) => {
-                    let (expected_open, expected_close) = (&cfg.delims[top_idx].0, &cfg.delims[top_idx].1);
+                    let (expected_open, expected_close) =
+                        (&cfg.delims[top_idx].0, &cfg.delims[top_idx].1);
                     return Err(format!(
                         "mismatched closing delimiter: expected '{}' to close '{}', but found '{}' at line {}, column {}",
                         expected_close, expected_open, close, s.scan_line, col
@@ -335,7 +343,11 @@ mod tests {
 
     fn three_pairs_cfg() -> Config {
         Config {
-            delims: vec![("(".into(), ")".into()), ("[".into(), "]".into()), ("{".into(), "}".into())],
+            delims: vec![
+                ("(".into(), ")".into()),
+                ("[".into(), "]".into()),
+                ("{".into(), "}".into()),
+            ],
             file: None,
             line_comments: vec![],
             comments: vec![],
@@ -489,7 +501,8 @@ mod tests {
                     c.nested_comments
                 );
                 assert_eq!(
-                    oa, ob,
+                    oa,
+                    ob,
                     "baseline/memmem output mismatch for {:?} cfg nested={}",
                     String::from_utf8_lossy(data),
                     c.nested_comments

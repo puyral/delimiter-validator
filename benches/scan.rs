@@ -1,15 +1,16 @@
 use std::io;
 use std::path::Path;
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use scheme_validator::scan::{read_all, read_all_memmem};
+use criterion::{Criterion, criterion_group, criterion_main};
 use scheme_validator::Config;
+use scheme_validator::scan::{read_all, read_all_memmem};
 
 fn sink() -> io::Sink {
     io::sink()
 }
 
-fn config() -> Config {    Config {
+fn config() -> Config {
+    Config {
         delims: vec![("(".into(), ")".into())],
         file: None,
         line_comments: vec![";".into()],
