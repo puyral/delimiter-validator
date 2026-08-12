@@ -17,6 +17,9 @@ fn config() -> Config {    Config {
         comments: vec![("#|".into(), "|#".into())],
         nested_comments: false,
         use_memmem: false,
+        start_line: None,
+        end_line: None,
+        verbose: false,
     }
 }
 

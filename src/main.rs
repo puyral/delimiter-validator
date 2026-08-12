@@ -23,7 +23,7 @@ fn run(cfg: &Config) -> Result<(), String> {
     let bytes = get_bytes::get_bytes(file)?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    scan(&bytes, cfg, cfg.use_memmem, &mut out)
+    scan(&bytes, cfg, &mut out)
 }
 
 fn parse_args() -> Config {
@@ -37,6 +37,9 @@ fn parse_args() -> Config {
     let mut comments = vec![];
     let mut nested_comments = false;
     let mut use_memmem = true;
+    let mut verbose = false;
+    let mut start_line = None;
+    let mut end_line = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -52,8 +55,15 @@ fn parse_args() -> Config {
             "-f" | "--file" => {
                 file = Some(PathBuf::from(next_arg(&mut args, &arg)));
             }
+            "-s" | "--start-line" => {
+                start_line = Some(line_num(&mut args, &arg));
+            }
+            "-e" | "--end-line" => {
+                end_line = Some(line_num(&mut args, &arg));
+            }
             "-n" | "--nested-comments" => nested_comments = true,
             "-b" | "--byte-by-byte" => use_memmem = false,
+            "-v" | "--verbose" => verbose = true,
             "--" => positional_only = true,
             _ if positional_only || !arg.starts_with('-') || arg == "-" => {
                 match (&bopen, &bclose) {
@@ -66,6 +76,15 @@ fn parse_args() -> Config {
         }
     }
 
+    if start_line == Some(0) || end_line == Some(0) {
+        display_error("line numbers are 1-based and must be >= 1");
+    }
+    if let (Some(s), Some(e)) = (start_line, end_line) {
+        if s > e {
+            display_error("--start-line must not be greater than --end-line");
+        }
+    }
+
     Config {
         open: bopen.unwrap_or_else(|| "(".to_string()),
         close: bclose.unwrap_or_else(|| ")".to_string()),
@@ -74,7 +93,16 @@ fn parse_args() -> Config {
         comments,
         nested_comments,
         use_memmem,
+        start_line,
+        end_line,
+        verbose,
     }
+}
+
+fn line_num(args: &mut std::iter::Skip<env::Args>, flag: &str) -> usize {
+    let v = next_arg(args, flag);
+    v.parse()
+        .unwrap_or_else(|_| display_error(&format!("{flag} requires a line number, got '{v}'")))
 }
 
 fn next_arg(args: &mut std::iter::Skip<env::Args>, flag: &str) -> String {
@@ -104,11 +132,17 @@ USAGE:
 
 Opening and closing delimiters are given as the two positional arguments
 (defaults: OPEN = \"(\", CLOSE = \")\"). Data is read from the file given with
--f, or from stdin when no file is given. For every line, the stream prints
-the current delimiter depth at the start of that line.
+-f, or from stdin when no file is given. By default nothing is printed on a
+balanced file; unbalanced delimiters are reported with their line and column
+and the program exits non-zero. Use -v/--verbose to print the whole file, one
+line at a time, prefixed by the line number and the delimiter depth at the
+start and end of that line (START->END).
 
 OPTIONS:
     -f, --file <FILE>             Read input from FILE instead of stdin.
+    -v, --verbose                 Print the whole file with per-line depth
+                                  (line number and START->END depth). Without
+                                  it, only errors are reported.
     -l, --line-comment-delimiter <DELIM>
                                   Treat DELIM as starting a line comment; the
                                   rest of the line is ignored. May be repeated.
@@ -119,6 +153,11 @@ OPTIONS:
                                    other. Off by default.
     -b, --byte-by-byte             Use the simple byte-by-byte scanner instead
                                    of the (default) fast substring-search one.
+    -s, --start-line <N>           In verbose mode, only print lines from N
+                                   onward (1-based). Depth is still computed
+                                   over the whole file.
+    -e, --end-line <N>             In verbose mode, only print lines up to N
+                                   (1-based).
     -h, --help                    Show this help message and exit.
 
 Use \"--\" to treat the remaining arguments as literal delimiters (for example

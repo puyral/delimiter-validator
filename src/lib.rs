@@ -9,4 +9,7 @@ pub struct Config {
     pub comments: Vec<(String, String)>,
     pub nested_comments: bool,
     pub use_memmem: bool,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub verbose: bool,
 }

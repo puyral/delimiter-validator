@@ -2,23 +2,71 @@ use std::io::Write;
 
 use crate::Config;
 
+#[derive(Debug, Clone, Copy)]
+struct Pos {
+    line: usize,
+    col: usize,
+}
+
 #[derive(Debug, Default)]
 struct State {
+    // Running delimiter depth (also used for the verbose per-line table).
     depth: isize,
-    start_line: usize,
-    start_depth: isize,
-    line_n: usize,
+    // Positions of currently-open delimiters, so the first truly-unbalanced
+    // one can be reported with line/column.
+    opens: Vec<Pos>,
+    // Position tracking while scanning.
+    scan_start: usize, // byte offset of the start of the current line
+    scan_line: usize,  // 1-based number of the current line
+    // State used only by the verbose per-line output.
+    verbose: bool,
+    line_start_depth: isize,
+    display_start: Option<usize>,
+    display_end: Option<usize>,
 }
 
 impl State {
-    fn println(&mut self, file: &[u8], i: usize, out: &mut dyn Write) -> Result<(), String> {
-        let line = str::from_utf8(&file[self.start_line..i])
-            .map_err(|_| format!("input is not valid UTF-8 on line {}", self.line_n + 1))?;
-        writeln!(out, "{}: {line}", self.start_depth)
-            .map_err(|e| format!("failed to write output: {e}"))?;
-        self.start_depth = self.depth;
-        self.start_line = i + 1;
-        self.line_n += 1;
+    fn from_cfg(cfg: &Config) -> Self {
+        State {
+            verbose: cfg.verbose,
+            display_start: cfg.start_line,
+            display_end: cfg.end_line,
+            scan_line: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Is the given 1-indexed line number within the display range?
+    fn in_range(&self, line_no: usize) -> bool {
+        let above = match self.display_start {
+            Some(s) => line_no >= s,
+            None => true,
+        };
+        let below = match self.display_end {
+            Some(e) => line_no <= e,
+            None => true,
+        };
+        above && below
+    }
+
+    /// Emit the line ending at byte `boundary` (the newline index, or `file.len()`
+    /// for a final line without a newline), then advance the line position.
+    fn end_line(
+        &mut self,
+        file: &[u8],
+        boundary: usize,
+        out: &mut dyn Write,
+    ) -> Result<(), String> {
+        if self.verbose && self.in_range(self.scan_line) {
+            let line = str::from_utf8(&file[self.scan_start..boundary]).map_err(|_| {
+                format!("input is not valid UTF-8 on line {}", self.scan_line)
+            })?;
+            writeln!(out, "{}: {}->{}: {line}", self.scan_line, self.line_start_depth, self.depth)
+                .map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        self.line_start_depth = self.depth;
+        self.scan_start = boundary + 1;
+        self.scan_line += 1;
         Ok(())
     }
 }
@@ -30,19 +78,28 @@ fn find_open<'a>(cfg: &'a Config, rest: &[u8]) -> Option<(&'a String, &'a String
         .map(|(o, c)| (o, c))
 }
 
-fn check_unclosed(in_comment: &[&[u8]]) -> Result<(), String> {
+fn finalize(in_comment: &[&[u8]], s: &State, cfg: &Config) -> Result<(), String> {
     if let Some(&close) = in_comment.last() {
         return Err(format!(
             "unclosed comment, expected closing delimiter \"{}\"",
             String::from_utf8_lossy(close)
         ));
     }
+    if let Some(first) = s.opens.first() {
+        return Err(format!(
+            "{} unclosed opening delimiter(s) '{}' (first at line {}, column {})",
+            s.opens.len(),
+            cfg.open,
+            first.line,
+            first.col
+        ));
+    }
     Ok(())
 }
 
 /// Process the byte(s) starting at index `i` (must be `< file.len()`), updating
-/// depth/comment state and printing lines as needed. Returns the index of the
-/// next byte to inspect.
+/// depth/comment state, printing lines (when verbose) and detecting errors.
+/// Returns the index of the next byte to inspect.
 fn step<'a>(
     file: &[u8],
     i: usize,
@@ -53,7 +110,7 @@ fn step<'a>(
 ) -> Result<usize, String> {
     let rest = &file[i..];
     if file[i] == b'\n' {
-        s.println(file, i, out)?;
+        s.end_line(file, i, out)?;
         return Ok(i + 1);
     }
 
@@ -69,11 +126,23 @@ fn step<'a>(
         return Ok(i + 1);
     }
 
+    let col = i - s.scan_start + 1;
+
     // opening/closing delimiter
     if rest.starts_with(cfg.open.as_bytes()) {
         s.depth += 1;
+        s.opens.push(Pos {
+            line: s.scan_line,
+            col,
+        });
     } else if rest.starts_with(cfg.close.as_bytes()) {
         s.depth -= 1;
+        if s.opens.pop().is_none() {
+            return Err(format!(
+                "unmatched closing delimiter '{}' at line {}, column {}",
+                cfg.close, s.scan_line, col
+            ));
+        }
     }
 
     // line comment: jump to end of line
@@ -83,8 +152,9 @@ fn step<'a>(
         .any(|d| rest.starts_with(d.as_bytes()))
     {
         let nl = memchr::memchr(b'\n', rest).unwrap_or(file.len() - i);
-        s.println(file, i + nl, out)?;
-        return Ok(i + nl + 1);
+        let boundary = i + nl;
+        s.end_line(file, boundary, out)?;
+        return Ok(boundary + 1);
     }
 
     // opening block comment
@@ -97,13 +167,13 @@ fn step<'a>(
 
 /// Baseline scanner: inspect every byte in turn.
 pub fn read_all(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result<(), String> {
-    let mut s: State = Default::default();
+    let mut s: State = State::from_cfg(cfg);
     let mut in_comment: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     while i < file.len() {
         i = step(file, i, cfg, &mut s, &mut in_comment, out)?;
     }
-    check_unclosed(&in_comment)
+    finalize(&in_comment, &s, cfg)
 }
 
 /// The set of first bytes that can begin a "significant" token: the open and
@@ -149,7 +219,7 @@ impl Candidates {
 /// every byte. This is the linear (memmem-style) variant.
 pub fn read_all_memmem(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result<(), String> {
     let cand = Candidates::new(cfg);
-    let mut s: State = Default::default();
+    let mut s: State = State::from_cfg(cfg);
     let mut in_comment: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     while i < file.len() {
@@ -159,13 +229,13 @@ pub fn read_all_memmem(file: &[u8], cfg: &Config, out: &mut dyn Write) -> Result
         }
         i = step(file, next, cfg, &mut s, &mut in_comment, out)?;
     }
-    check_unclosed(&in_comment)
+    finalize(&in_comment, &s, cfg)
 }
 
-/// Run the scanner, using the memmem (substring-search) variant when
-/// `use_memmem` is set. Output is written to `out`.
-pub fn scan<W: Write>(file: &[u8], cfg: &Config, use_memmem: bool, out: &mut W) -> Result<(), String> {
-    if use_memmem {
+/// Run the scanner. By default only errors are reported (as `Err`); with
+/// `cfg.verbose` the whole per-line depth table is emitted to `out` as well.
+pub fn scan<W: Write>(file: &[u8], cfg: &Config, out: &mut W) -> Result<(), String> {
+    if cfg.use_memmem {
         read_all_memmem(file, cfg, out)
     } else {
         read_all(file, cfg, out)
@@ -189,6 +259,9 @@ mod tests {
             comments: vec![],
             nested_comments: false,
             use_memmem: false,
+            start_line: None,
+            end_line: None,
+            verbose: true,
         }
     }
 
@@ -202,6 +275,26 @@ mod tests {
     fn non_utf8_is_reported() {
         let mut out = sink();
         assert!(read_all(b"\xff\xfe\n", &cfg("(", ")"), &mut out).is_err());
+    }
+
+    #[test]
+    fn unmatched_close_is_reported() {
+        let mut out = sink();
+        let err = read_all(b"(a)\n)\n", &cfg("(", ")"), &mut out).unwrap_err();
+        assert!(
+            err.contains("line 2, column 1"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn unclosed_open_is_reported() {
+        let mut out = sink();
+        let err = read_all(b"(a\n  (b\n", &cfg("(", ")"), &mut out).unwrap_err();
+        assert!(
+            err.contains("line 1, column 1"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[test]
@@ -235,7 +328,49 @@ mod tests {
         let mut c = cfg("(", ")");
         c.line_comments = vec![";".into()];
         let mut out = sink();
-        assert!(read_all(b"(a ; (unclosed))\n(b)", &c, &mut out).is_ok());
+        // The parens after "; " must be ignored; this input only balances if
+        // the line comment is really skipped.
+        assert!(read_all(b"(a ; (unclosed))\n(b))", &c, &mut out).is_ok());
+    }
+
+    #[test]
+    fn line_filter_keeps_depth_accurate() {
+        let data = b"(a (b)\n  c)\n(d)\n";
+        let mut c = cfg("(", ")");
+        c.start_line = Some(2);
+        c.end_line = Some(2);
+        let mut out = Vec::new();
+        assert!(read_all(data, &c, &mut out).is_ok());
+        // The filtered range shows only line 2, but with the depth that line
+        // actually has after accounting for the lines above it.
+        assert_eq!(out, b"2: 1->0:   c)\n");
+    }
+
+    #[test]
+    fn line_filter_start_only() {
+        let mut c = cfg("(", ")");
+        c.start_line = Some(2);
+        let data = b"(a\nb)\n(c)\n";
+        let mut out = Vec::new();
+        assert!(read_all(data, &c, &mut out).is_ok());
+        assert_eq!(out, b"2: 1->0: b)\n3: 0->0: (c)\n");
+    }
+
+    #[test]
+    fn non_verbose_emits_nothing_on_success() {
+        let mut c = cfg("(", ")");
+        c.verbose = false;
+        let mut out = Vec::new();
+        assert!(read_all(b"(a)\n(b)\n", &c, &mut out).is_ok());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn non_verbose_still_reports_errors() {
+        let mut c = cfg("(", ")");
+        c.verbose = false;
+        let mut out = sink();
+        assert!(read_all(b"(a\n", &c, &mut out).is_err());
     }
 
     /// The memmem scanner must be byte-for-byte equivalent to the baseline.
@@ -259,7 +394,10 @@ mod tests {
         cn.line_comments = vec![";".into()];
         cn.comments = vec![("#|".into(), "|#".into())];
         cn.nested_comments = true;
-        let configs = vec![c, cn, cfg("{", "}"), cfg("(", ")")];
+        let mut cf = cfg("(", ")");
+        cf.start_line = Some(2);
+        cf.end_line = Some(3);
+        let configs = vec![c, cn, cfg("{", "}"), cfg("(", ")"), cf];
         for c in &configs {
             for data in sample() {
                 let mut oa = sink();
