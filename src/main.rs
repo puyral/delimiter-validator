@@ -108,14 +108,17 @@ fn parse_args(
         match arg.as_str() {
             "-h" | "--help" => display_help(0),
             "-l" | "--line-comment-delimiter" => {
-                line_comments.push(args.next().expect("a line comment delimiter"));
+                let d = next_arg(&mut args, &arg);
+                line_comments.push(d);
             }
             "-c" | "--comment-delimiter" => {
-                let open = args.next().expect("a comment opening delimiter");
-                let close = args.next().expect("a comment closing delimiter");
+                let open = next_arg(&mut args, &arg);
+                let close = next_arg(&mut args, &arg);
                 comments.push((open, close));
             }
-            "-f" | "--file" => *file = Some(args.next().expect("a file path").parse().unwrap()),
+            "-f" | "--file" => {
+                *file = Some(PathBuf::from(next_arg(&mut args, &arg)));
+            }
             _ => match (&bopen, &bclose) {
                 (None, None) => {
                     bopen = Some(arg);
@@ -123,20 +126,58 @@ fn parse_args(
                 (Some(_), None) => {
                     bclose = Some(arg);
                 }
-                _ => {
-                    eprintln!("opening and closing delimiter already defined");
-                    exit(1)
-                }
+                _ => display_error("opening and closing delimiters already defined"),
             },
         }
     }
-    (
-        bopen.expect("an opening delimiter"),
-        bclose.expect("a closing delimiter"),
-    )
+    (bopen.unwrap_or_else(|| "(".to_string()), bclose.unwrap_or_else(|| ")".to_string()))
 }
 
-fn display_help(ret: i32) {
-    println!("help message");
+fn next_arg(args: &mut std::iter::Skip<env::Args>, flag: &str) -> String {
+    match args.next() {
+        Some(v) => v,
+        None => display_error(&format!("{flag} requires a value")),
+    }
+}
+
+fn display_error(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    eprintln!();
+    print_help();
+    exit(2)
+}
+
+fn print_help() {
+    println!(
+        "\
+scheme-validator {ver}
+
+Check that Scheme (or other Lisp-family) delimiters are balanced.
+
+USAGE:
+    scheme-validator [OPTIONS] [OPEN CLOSE]
+    scheme-validator [OPTIONS] -f FILE OPEN CLOSE
+
+Opening and closing delimiters are given as the two positional arguments
+(defaults: OPEN = \"(\", CLOSE = \")\"). Data is read from the file given with
+-f, or from stdin when no file is given. For every line, the stream prints
+the current delimiter depth at the start of that line.
+
+OPTIONS:
+    -f, --file <FILE>             Read input from FILE instead of stdin.
+    -l, --line-comment-delimiter <DELIM>
+                                  Treat DELIM as starting a line comment; the
+                                  rest of the line is ignored. May be repeated.
+    -c, --comment-delimiter <OPEN> <CLOSE>
+                                  Treat OPEN/CLOSE as a block comment pair;
+                                  anything inside is ignored. May be repeated.
+    -h, --help                    Show this help message and exit.
+",
+        ver = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn display_help(ret: i32) -> ! {
+    print_help();
     exit(ret)
 }
